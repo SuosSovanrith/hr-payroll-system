@@ -5,18 +5,36 @@
 #   Minikube's default StorageClass creates the disk automatically; the data survives pod restarts.
 #   ReadWriteOnce is enough on a single-node cluster (all pods share the one node).
 # -----------------------------------------------------------------------------
+# WHAT THIS FILE DOES
+#   A pod's own filesystem is temporary: when the pod is deleted, its files are lost. A
+#   PersistentVolumeClaim (PVC) is a request for permanent disk space that lives independently
+#   of any pod. We ask for 1 GiB; Minikube's storage provisioner creates a matching
+#   PersistentVolume (the actual disk) and binds it to this claim automatically.
+#
+# HOW IT IS USED (the "shared volume" requirement)
+#   - 11-18 service files : mount it at /var/log/hr and WRITE <service>-<pod>.log
+#   - 10-api-gateway.yaml : the gateway pod mounts it in TWO containers (app + log-tail sidecar)
+#   - 20-log-viewer.yaml  : an nginx pod mounts it READ-ONLY and shows the files in the browser
+#   Because they all reference the claim name "hr-logs", they all see the same folder.
+#
+# WHY "Pending" AT FIRST?
+#   With Minikube's default storage class the claim stays Pending until the first pod that
+#   uses it is scheduled, then it becomes Bound. This is normal.
+# -----------------------------------------------------------------------------
 # Owner  : Member 2
 # Apply  : kubectl apply -f k8s/03-storage.yaml
 # Verify : kubectl get pvc -n hr-system      (STATUS becomes Bound once the first pod uses it)
 # =============================================================================
-apiVersion: v1
+apiVersion: v1                       # PVCs are part of the core API group
 kind: PersistentVolumeClaim
 metadata:
-  name: hr-logs
-  namespace: hr-system
+  name: hr-logs                      # the name pods use in `claimName: hr-logs`
+  namespace: hr-system               # a PVC belongs to one namespace; only pods there can use it
 spec:
   accessModes:
     - ReadWriteOnce        # one node may mount it read-write
+                           # (many PODS on that same node can still share it, which is our case)
   resources:
     requests:
       storage: 1Gi         # size of the shared log disk
+  # No `storageClassName` is set, so Minikube's default StorageClass ("standard") is used.

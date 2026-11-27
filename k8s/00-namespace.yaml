@@ -1,11 +1,25 @@
 # =============================================================================
 # Namespace: one isolated "folder" in the cluster that holds everything for this project.
 # -----------------------------------------------------------------------------
+# WHAT THIS FILE DOES
+#   A namespace is a way to group and separate resources inside one Kubernetes cluster.
+#   Every other file in this project says `namespace: hr-system`, so all the pods, services,
+#   ConfigMaps, Secrets and volumes live together in this one namespace.
+#
+# WHY IT MATTERS
+#   - Keeps our project separate from Minikube's own system components (kube-system, ingress-nginx).
+#   - Names only need to be unique inside the namespace.
+#   - Short DNS names such as "login-service:3002" work because the pods share this namespace.
+#   - Deleting the namespace (see scripts/destroy.ps1) removes EVERYTHING inside it in one go.
+#
+# THIS FILE MUST BE APPLIED FIRST: the other files refer to the namespace, and Kubernetes
+# will refuse to create them if "hr-system" does not exist yet.
+# -----------------------------------------------------------------------------
 # Owner  : Member 3
 # Apply  : kubectl apply -f k8s/00-namespace.yaml
 # Verify : kubectl get ns hr-system
 # =============================================================================
-apiVersion: v1
-kind: Namespace
+apiVersion: v1             # Namespaces belong to the core API group, so the version is just "v1"
+kind: Namespace            # the type of object we are creating
 metadata:
-  name: hr-system
+  name: hr-system          # the name every other YAML file refers to

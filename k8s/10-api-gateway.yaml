@@ -2,6 +2,25 @@
 # API Gateway: the ONLY entry point. JWT check + RBAC, then proxies to the services.
 # 2 replicas = load balancing.
 # -----------------------------------------------------------------------------
+# WHAT THIS FILE DOES
+#   The gateway is the front door of the whole system. For every request it:
+#     1. looks the route up in its route table (unknown route -> 404),
+#     2. verifies the JWT login token (missing/invalid/expired -> 401),
+#     3. checks the user's role, i.e. RBAC (not allowed -> 403),
+#     4. strips any x-user-* / x-internal-key headers the client tried to send, then adds
+#        trusted ones, and forwards the request to the right microservice,
+#     5. afterwards sends an audit event to the audit-service (fire-and-forget).
+#   It is the only service that runs MORE than one pod (2 replicas), and it is the only place
+#   where JWTs are verified.
+#
+# WHAT IT CREATES
+#   1. Deployment "api-gateway" : 2 identical pods, each with TWO containers
+#        - "api-gateway" : the Node.js gateway
+#        - "log-tail"    : a tiny sidecar that prints the gateway's log file
+#   2. Service "api-gateway"    : one stable internal address (api-gateway:3000) that spreads
+#                                 traffic across both pods (this is the load balancing).
+#   The Ingress (30-ingress.yaml) sends /api and /health to this Service.
+# -----------------------------------------------------------------------------
 # Owner  : Member 1
 # Apply  : kubectl apply -f k8s/10-api-gateway.yaml
 # Verify : kubectl get pods,svc -n hr-system -l app=api-gateway
@@ -18,51 +37,72 @@
 # -----------------------------------------------------------------------------
 # Deployment: keeps the desired number of pods running
 # -----------------------------------------------------------------------------
-apiVersion: apps/v1
+apiVersion: apps/v1                  # API group/version that defines the Deployment object
 kind: Deployment
 metadata:
-  name: api-gateway
-  namespace: hr-system
+  name: api-gateway                  # name of the Deployment (shown by `kubectl get deploy`)
+  namespace: hr-system               # our project namespace (see 00-namespace.yaml)
   labels:
-    app: api-gateway
+    app: api-gateway                 # label on the Deployment itself, handy for filtering with -l
 spec:
-  replicas: 2
+  replicas: 2                        # run 2 identical pods; the Service shares traffic between them
+                                     # (change to 4 for the scaling demo, then back to 2)
 
+  # The selector tells the Deployment which pods it owns. It MUST match the pod labels below.
   selector:
     matchLabels:
       app: api-gateway
 
   # Rolling update: replace pods one at a time
+  # When the pod template changes (new image, new memory limit...), Kubernetes does not kill
+  # everything at once. It swaps pods gradually following the two numbers below.
   strategy:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0   # never take a gateway pod down before its replacement is ready
-      maxSurge: 1
+      maxSurge: 1         # allow 1 EXTRA pod (3 in total) while the update is in progress
 
+  # The template is the blueprint for every pod this Deployment creates.
   template:
     metadata:
       labels:
-        app: api-gateway
+        app: api-gateway             # the Service finds the pods through this label
     spec:
+      # By default Kubernetes injects environment variables (like FOO_SERVICE_HOST) for every
+      # Service in the namespace into every pod. We use DNS names instead, so switch that off.
       enableServiceLinks: false      # do not inject extra env vars for every Service
 
-      # The image runs as the non-root "node" user (uid 1000)
+      # Pod-level security settings. The image runs as the non-root "node" user (uid 1000)
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
+        runAsNonRoot: true           # refuse to start if the container would run as root
+        runAsUser: 1000              # run as user id 1000 (the "node" user)
+        runAsGroup: 1000             # ...and group id 1000
         fsGroup: 1000                # lets that user write to the shared log volume
+                                     # (mounted volumes get this group ownership)
 
       containers:
         # --- Main container: the gateway itself ---
-        - name: api-gateway
-          image: suossovanrith/hr-api-gateway:v1
-          imagePullPolicy: Always
+        - name: api-gateway          # container name inside the pod
+          image: suossovanrith/hr-api-gateway:v1   # Docker Hub image (must be Public); tag v1
+          imagePullPolicy: Always    # always check Docker Hub for the image when the pod starts
 
           # Log to the shared volume as well as to stdout: node runs as PID 1 (exec) so it receives SIGTERM
           # directly; a background `tee` copies everything it prints into /var/log/hr/<service>-<pod>.log.
-          command: ["/bin/sh", "-c"]
-          args:
+          #
+          # How the start-up script below works (comments cannot go inside the script itself,
+          # because everything inside a "|" block is treated as script text, not YAML):
+          #   1. `mkdir -p /var/log/hr`  : make sure the log folder exists on the shared volume.
+          #   2. `mkfifo /tmp/out.fifo`  : create a "named pipe" (a file that passes data between processes).
+          #   3. `tee -a ... < fifo &`   : start `tee` in the background. It reads from the pipe and writes
+          #                                every line BOTH to the console (so `kubectl logs` works) AND
+          #                                appends it to the log file. $HOSTNAME is the pod name, so
+          #                                each gateway pod gets its own file.
+          #   4. `exec node ... > fifo`  : start the app and send its stdout+stderr into the pipe.
+          #                                `exec` replaces the shell with node, so node becomes PID 1 and
+          #                                receives Kubernetes' stop signal (SIGTERM) directly, which
+          #                                lets it shut down cleanly.
+          command: ["/bin/sh", "-c"]   # run a shell...
+          args:                        # ...and give it the script below to run
             - |
               mkdir -p /var/log/hr
               mkfifo /tmp/out.fifo
@@ -70,20 +110,25 @@ spec:
               exec node src/server.js > /tmp/out.fifo 2>&1
 
           ports:
-            - containerPort: 3000
+            - containerPort: 3000    # port the gateway listens on
 
           # Non-secret settings (service URLs, NODE_ENV, ...) from ConfigMap "hr-config"
+          # `envFrom` copies EVERY key of the ConfigMap in as an environment variable. The gateway needs
+          # all the *_SERVICE_URL values to know where to forward requests, plus REDIS_DISABLED.
           envFrom:
             - configMapRef:
                 name: hr-config
 
           # Sensitive values come from Secret "hr-secrets"
+          # The gateway gets only two keys. It has NO database access (no MONGODB_URI).
           env:
+            # Used to VERIFY the JWT on every incoming request (Login signs with the same key).
             - name: JWT_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: hr-secrets
-                  key: JWT_SECRET
+                  name: hr-secrets      # the Secret object (02-secret.yaml)
+                  key: JWT_SECRET       # which key inside that Secret to read
+            # Added to every forwarded request so the services know it came through the gateway.
             - name: INTERNAL_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -91,44 +136,64 @@ spec:
                   key: INTERNAL_API_KEY
 
           # Service sends traffic only to pods that answer here
+          # Readiness probe: until /health answers with a 2xx status, the pod is "not Ready" and the
+          # Service sends it no traffic. During a rolling update this is what makes it zero-downtime:
+          # the old pod is only removed once the new pod passes this check.
           readinessProbe:
             httpGet:
               path: /health
               port: 3000
-            initialDelaySeconds: 8
-            periodSeconds: 10
+            initialDelaySeconds: 8   # wait 8 s after the container starts before the first check
+            periodSeconds: 10        # then check every 10 s
 
           # Kubernetes restarts the container if this keeps failing
+          # Liveness probe: if /health fails 3 times in a row, the container is considered stuck
+          # and Kubernetes kills and restarts it.
           livenessProbe:
             httpGet:
               path: /health
               port: 3000
-            initialDelaySeconds: 30
-            periodSeconds: 20
-            failureThreshold: 3
+            initialDelaySeconds: 30  # give the app 30 s to boot before judging it "dead"
+            periodSeconds: 20        # check every 20 s
+            failureThreshold: 3      # restart only after 3 consecutive failures (~60 s)
 
+          # requests = what the scheduler reserves for the pod; limits = the hard ceiling.
+          # CPU "50m" means 50 millicores = 5% of one CPU core.
+          # (The rolling-update demo changes the memory limit 256Mi -> 320Mi to trigger a new rollout.)
           resources:
             requests:
-              cpu: 50m
-              memory: 96Mi
+              cpu: 50m               # guaranteed minimum CPU
+              memory: 96Mi           # guaranteed minimum memory
             limits:
-              cpu: 300m
-              memory: 256Mi
+              cpu: 300m              # CPU is throttled above this
+              memory: 256Mi          # the container is killed (OOMKilled) if it exceeds this
 
+          # Attach the shared volume (declared under "volumes" at the bottom) to a folder in this container.
           volumeMounts:
-            - name: hr-logs
-              mountPath: /var/log/hr
+            - name: hr-logs          # must match a volume name declared below
+              mountPath: /var/log/hr # the folder where the volume appears inside the container
 
         # --- Sidecar container: second container in the SAME pod, shares the log volume ---
         # View it with:  kubectl logs <gateway-pod> -c log-tail -n hr-system
+        # A "sidecar" is a helper container that runs next to the main one. Both containers are in the
+        # same pod, so they share the network and can both mount the same volume. This one proves
+        # that TWO CONTAINERS can share ONE volume: the gateway writes the log file and the sidecar reads it.
         - name: log-tail
-          image: busybox:1.36
+          image: busybox:1.36        # a tiny image (about 4 MB) that includes `tail` and `touch`
+
+          # Script explanation (not placed inside the script, see the note above):
+          #   `touch ...`  : create the log file if the gateway has not created it yet, so `tail`
+          #                  does not fail when this container starts first.
+          #   `tail -n +1 -F ...` : print the file from line 1 and keep following it as new lines arrive;
+          #                  -F also keeps working if the file is recreated. Whatever it prints
+          #                  shows up in `kubectl logs <pod> -c log-tail`.
           command: ["/bin/sh", "-c"]
           args:
             - |
               touch /var/log/hr/api-gateway-$HOSTNAME.log
               tail -n +1 -F /var/log/hr/api-gateway-$HOSTNAME.log
 
+          # Very small limits: this container only prints text.
           resources:
             requests:
               cpu: 10m
@@ -138,14 +203,15 @@ spec:
               memory: 32Mi
 
           volumeMounts:
-            - name: hr-logs
+            - name: hr-logs          # the SAME volume the gateway container writes to
               mountPath: /var/log/hr
 
       # Shared log volume (see 03-storage.yaml)
+      # `volumes` is declared once for the whole pod; each container then chooses where to mount it.
       volumes:
         - name: hr-logs
           persistentVolumeClaim:
-            claimName: hr-logs
+            claimName: hr-logs       # the PVC created in 03-storage.yaml
 ---
 # -----------------------------------------------------------------------------
 # Service: stable internal name for the gateway pods (load-balances across them)
@@ -153,14 +219,16 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: api-gateway
+  name: api-gateway                  # DNS name: http://api-gateway:3000 (used by the Ingress)
   namespace: hr-system
   labels:
     app: api-gateway
 spec:
   type: ClusterIP                    # reachable only inside the cluster
+                                     # (outside traffic arrives through the Ingress instead)
   selector:
-    app: api-gateway
+    app: api-gateway                 # send traffic to every READY pod with this label.
+                                     # With 2 pods, requests are spread between them (load balancing).
   ports:
-    - port: 3000
-      targetPort: 3000
+    - port: 3000                     # port other pods / the Ingress use to reach the Service
+      targetPort: 3000               # port on the container that receives the traffic

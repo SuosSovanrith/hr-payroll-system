@@ -3,6 +3,14 @@
 # It is the second backend of the Ingress fanout (http://hrsystem.com/logs/) and proves that a DIFFERENT pod
 # can read the files written by the service pods.
 # -----------------------------------------------------------------------------
+# WHAT THIS FILE DOES
+#   Creates three objects:
+#     1. ConfigMap "log-viewer-conf" : the nginx configuration file (stored in Kubernetes, not in an image)
+#     2. Deployment "log-viewer"     : one nginx pod that mounts the shared volume AND that config file
+#     3. Service "log-viewer"        : internal address log-viewer:80 that the Ingress sends /logs traffic to
+#   Result: opening http://hrsystem.com/logs/ shows a directory listing of every
+#   <service>-<pod>.log file written by the other pods. It never writes anything.
+# -----------------------------------------------------------------------------
 # Owner  : Member 2
 # Apply  : kubectl apply -f k8s/20-log-viewer.yaml
 # Verify : kubectl get pods -n hr-system -l app=log-viewer      then open http://hrsystem.com/logs/
@@ -11,13 +19,23 @@
 # -----------------------------------------------------------------------------
 # ConfigMap: nginx config that exposes /var/log/hr under the /logs/ URL path
 # -----------------------------------------------------------------------------
+# Explanation of the nginx config below (comments are NOT placed inside it, because the
+# text under "default.conf: |" is copied as-is into the file that nginx reads):
+#   listen 80                          : nginx listens on port 80 inside the pod
+#   charset utf-8                      : send text with UTF-8 so characters display correctly
+#   location = /logs { return 301 ...} : if someone opens "/logs" (no trailing slash), redirect to "/logs/"
+#   location /logs/ { alias ... }      : requests under /logs/ are answered with files from /var/log/hr/
+#                                        ("alias" replaces the matched URL prefix with that folder)
+#   autoindex on                       : when the URL is a folder, show a clickable list of the files
+#   default_type text/plain            : serve .log files as plain text so the browser DISPLAYS them
+#                                        instead of downloading them
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: log-viewer-conf
+  name: log-viewer-conf              # referenced by the "conf" volume in the Deployment below
   namespace: hr-system
 data:
-  default.conf: |
+  default.conf: |                    # the key becomes a file name (default.conf) when mounted as a volume
     server {
       listen 80;
       charset utf-8;
@@ -40,31 +58,35 @@ metadata:
   labels:
     app: log-viewer
 spec:
-  replicas: 1
+  replicas: 1                        # one viewer pod is enough
   selector:
     matchLabels:
-      app: log-viewer
+      app: log-viewer                # must match the pod labels below
   template:
     metadata:
       labels:
-        app: log-viewer
+        app: log-viewer              # the Service finds the pod through this label
     spec:
       enableServiceLinks: false      # do not inject extra env vars for every Service
 
+      # No securityContext here: the official nginx image has to start as root so it can open
+      # port 80 and manage its own files. It only READS the log volume, so this is acceptable.
       containers:
         - name: nginx
-          image: nginx:1.27-alpine
+          image: nginx:1.27-alpine   # official nginx, "alpine" = very small Linux base
           ports:
-            - containerPort: 80
+            - containerPort: 80      # nginx listens on port 80
 
           # Pod receives traffic only after the log page answers
+          # (readiness probe: the pod is added to the Service only when /logs/ responds successfully)
           readinessProbe:
             httpGet:
               path: /logs/
               port: 80
-            initialDelaySeconds: 3
-            periodSeconds: 10
+            initialDelaySeconds: 3   # first check 3 s after start
+            periodSeconds: 10        # then every 10 s
 
+          # Small limits: serving a directory listing needs very little.
           resources:
             requests:
               cpu: 10m
@@ -74,22 +96,25 @@ spec:
               memory: 64Mi
 
           volumeMounts:
+            # 1) The shared log volume, mounted READ-ONLY at the same path the services write to
             - name: hr-logs
               mountPath: /var/log/hr
               readOnly: true         # the viewer can read the logs but never change them
+            # 2) The nginx config from the ConfigMap, mounted over nginx's default config file
             - name: conf
               mountPath: /etc/nginx/conf.d/default.conf
               subPath: default.conf  # mount just this one file, not the whole folder
+                                     # (without subPath the whole conf.d folder would be replaced)
 
       volumes:
         # Shared log volume (see 03-storage.yaml)
         - name: hr-logs
           persistentVolumeClaim:
-            claimName: hr-logs
+            claimName: hr-logs       # the same PVC the service pods write to
         # nginx config from the ConfigMap above
         - name: conf
           configMap:
-            name: log-viewer-conf
+            name: log-viewer-conf    # each key of the ConfigMap becomes a file in the volume
 ---
 # -----------------------------------------------------------------------------
 # Service: internal name "log-viewer:80", used by the Ingress for the /logs path
@@ -97,14 +122,14 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: log-viewer
+  name: log-viewer                   # referenced by the /logs rule in 30-ingress.yaml
   namespace: hr-system
   labels:
     app: log-viewer
 spec:
   type: ClusterIP                    # reachable only inside the cluster
   selector:
-    app: log-viewer
+    app: log-viewer                  # send traffic to pods with this label
   ports:
-    - port: 80
-      targetPort: 80
+    - port: 80                       # port the Ingress connects to
+      targetPort: 80                 # nginx's port inside the pod
