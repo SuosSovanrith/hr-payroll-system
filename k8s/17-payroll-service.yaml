@@ -1,6 +1,32 @@
 # =============================================================================
 # Payroll Service (database hr_payroll). Calls the Employee and Attendance services internally.
 # -----------------------------------------------------------------------------
+# WHAT THIS FILE DOES
+#   Manages salaries and payslips. Main endpoints:
+#     - PUT/GET /api/payroll/salary/:userId   set / read a salary structure
+#     - POST    /api/payroll/generate         HR/Admin; builds a payslip for { userId, month }
+#     - GET     /api/payroll/payslips[/me|/:id]   list / read payslips
+#   Formula: hourly = base/160, overtimePay = overtimeHours x hourly x 1.5,
+#   gross = base + overtimePay, tax = 10%, social = 5%, net = gross - tax - social.
+#   To generate a payslip it calls the Employee service (profile) and the Attendance
+#   service (monthly hours) over the internal network. Their addresses are
+#   EMPLOYEE_SERVICE_URL and ATTENDANCE_SERVICE_URL, which arrive through the ConfigMap
+#   (envFrom below), so this file needs no extra settings for those calls.
+#
+# WHAT IT CREATES (two Kubernetes objects, separated by a "---" line below):
+#   1. Deployment "payroll-service": tells Kubernetes "always keep 1 pod running this
+#      container image". If the pod crashes or is deleted, Kubernetes starts a new one
+#      automatically (self-healing).
+#   2. Service "payroll-service": a stable internal address (payroll-service:3007) in front of
+#      the pod. Pod IP addresses change every time a pod is recreated, but the Service
+#      name never changes, so other pods can always find this service by name.
+#
+# HOW IT FITS IN THE SYSTEM
+#   Client -> Ingress -> api-gateway -> payroll-service
+#   This Service is type ClusterIP, so it is NOT reachable from outside the cluster.
+#   Only other pods (mainly the gateway) can call it. On top of that, the service itself
+#   rejects any request that does not carry the correct x-internal-key header.
+# -----------------------------------------------------------------------------
 # Owner  : Member 3
 # Apply  : kubectl apply -f k8s/17-payroll-service.yaml
 # Verify : kubectl get pods,svc -n hr-system -l app=payroll-service
@@ -12,41 +38,62 @@
 # -----------------------------------------------------------------------------
 # Deployment: keeps the desired number of pods running
 # -----------------------------------------------------------------------------
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: apps/v1                  # API group/version that defines the Deployment object
+kind: Deployment                     # the type of object we are creating
 metadata:
-  name: payroll-service
-  namespace: hr-system
+  name: payroll-service                     # name of the Deployment (shown by `kubectl get deploy`)
+  namespace: hr-system               # put it in our project namespace (see 00-namespace.yaml)
   labels:
-    app: payroll-service
+    app: payroll-service                    # label on the Deployment itself, handy for filtering with -l
 spec:
-  replicas: 1
+  replicas: 1                        # how many identical pods to run (only the gateway runs 2)
+
+  # The selector tells the Deployment which pods belong to it. It MUST match the
+  # labels in "template.metadata.labels" below, otherwise Kubernetes rejects the file.
   selector:
     matchLabels:
       app: payroll-service
+
+  # The template is the blueprint for every pod this Deployment creates.
   template:
     metadata:
       labels:
-        app: payroll-service
+        app: payroll-service                # pods get this label; the Service below finds pods through it
     spec:
+      # By default Kubernetes injects environment variables (like FOO_SERVICE_HOST) for every
+      # Service in the namespace into every pod. We use DNS names instead, so switch that off.
       enableServiceLinks: false      # do not inject extra env vars for every Service
 
-      # The image runs as the non-root "node" user (uid 1000)
+      # Pod-level security settings. The image runs as the non-root "node" user (uid 1000)
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
+        runAsNonRoot: true           # Kubernetes refuses to start the container if it would run as root
+        runAsUser: 1000              # run the process as user id 1000 (the "node" user)
+        runAsGroup: 1000             # ...and group id 1000
         fsGroup: 1000                # lets that user write to the shared log volume
+                                     # (mounted volumes get this group ownership)
 
       containers:
-        - name: payroll-service
-          image: suossovanrith/hr-payroll-service:v1
-          imagePullPolicy: Always
+        - name: payroll-service             # container name inside the pod
+          image: suossovanrith/hr-payroll-service:v1   # Docker Hub image (repository must be Public); tag v1
+          imagePullPolicy: Always    # always check Docker Hub for the image when the pod starts
 
           # Log to the shared volume as well as to stdout: node runs as PID 1 (exec) so it receives SIGTERM
           # directly; a background `tee` copies everything it prints into /var/log/hr/<service>-<pod>.log.
-          command: ["/bin/sh", "-c"]
-          args:
+          #
+          # How the start-up script below works (comments cannot go inside the script itself,
+          # because everything inside a "|" block is treated as script text, not YAML):
+          #   1. `mkdir -p /var/log/hr`  : make sure the log folder exists on the shared volume.
+          #   2. `mkfifo /tmp/out.fifo`  : create a "named pipe" (a file that passes data between processes).
+          #   3. `tee -a ... < fifo &`   : start `tee` in the background. It reads from the pipe and writes
+          #                                every line BOTH to the console (so `kubectl logs` works) AND
+          #                                appends it to the log file. $HOSTNAME is the pod name, so
+          #                                each pod gets its own file, e.g. payroll-service-<pod-name>.log.
+          #   4. `exec node ... > fifo`  : start the app and send its stdout+stderr into the pipe.
+          #                                `exec` replaces the shell with node, so node becomes PID 1 and
+          #                                receives Kubernetes' stop signal (SIGTERM) directly, which
+          #                                lets it shut down cleanly.
+          command: ["/bin/sh", "-c"]   # run a shell...
+          args:                        # ...and give it the script below to run
             - |
               mkdir -p /var/log/hr
               mkfifo /tmp/out.fifo
@@ -54,60 +101,74 @@ spec:
               exec node src/server.js > /tmp/out.fifo 2>&1
 
           ports:
-            - containerPort: 3007
+            - containerPort: 3007   # port the app listens on (informational; the Service/probes use it)
 
           # Non-secret settings (service URLs, NODE_ENV, ...) from ConfigMap "hr-config"
+          # `envFrom` copies EVERY key of the ConfigMap in as an environment variable.
           envFrom:
             - configMapRef:
                 name: hr-config
 
           # Sensitive values come from Secret "hr-secrets"
+          # Here we pick only the keys this service needs (least privilege).
           env:
+            # MongoDB Atlas connection string. The service connects to its own database (hr_payroll).
             - name: MONGODB_URI
               valueFrom:
                 secretKeyRef:
-                  name: hr-secrets
-                  key: MONGODB_URI
+                  name: hr-secrets      # the Secret object (02-secret.yaml)
+                  key: MONGODB_URI      # which key inside that Secret to read
+            # Shared key: incoming requests must send it in the x-internal-key header, and
+            # this service sends it when it calls other services. Blocks direct access.
             - name: INTERNAL_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: hr-secrets
                   key: INTERNAL_API_KEY
-
           # Service sends traffic only to pods that answer here
+          # Readiness probe: until /health answers with a 2xx status, the pod is "not Ready" and
+          # the Service will not send it any traffic. This avoids requests hitting a pod that is
+          # still starting up (e.g. still connecting to MongoDB).
           readinessProbe:
             httpGet:
               path: /health
               port: 3007
-            initialDelaySeconds: 8
-            periodSeconds: 10
+            initialDelaySeconds: 8   # wait 8 s after the container starts before the first check
+            periodSeconds: 10        # then check every 10 s
 
           # Kubernetes restarts the container if this keeps failing
+          # Liveness probe: if /health fails 3 times in a row, the container is considered stuck
+          # and Kubernetes kills and restarts it.
           livenessProbe:
             httpGet:
               path: /health
               port: 3007
-            initialDelaySeconds: 30
-            periodSeconds: 20
-            failureThreshold: 3
+            initialDelaySeconds: 30  # give the app 30 s to boot before judging it "dead"
+            periodSeconds: 20        # check every 20 s
+            failureThreshold: 3      # restart only after 3 consecutive failures (~60 s)
 
+          # requests = what the scheduler reserves for the pod; limits = the hard ceiling.
+          # CPU "50m" means 50 millicores = 5% of one CPU core.
           resources:
             requests:
-              cpu: 50m
-              memory: 96Mi
+              cpu: 50m               # guaranteed minimum CPU
+              memory: 96Mi           # guaranteed minimum memory
             limits:
-              cpu: 300m
-              memory: 256Mi
+              cpu: 300m              # CPU is throttled above this
+              memory: 256Mi          # the container is killed (OOMKilled) if it exceeds this
 
+          # Attach the shared volume (declared under "volumes" below) to a folder in the container.
           volumeMounts:
-            - name: hr-logs
-              mountPath: /var/log/hr
+            - name: hr-logs          # must match a volume name declared below
+              mountPath: /var/log/hr # the folder where the volume appears inside the container
 
       # Shared log volume (see 03-storage.yaml)
+      # This links the pod to the PersistentVolumeClaim "hr-logs". Every service pod uses the same
+      # claim, so they all see the same folder and the log-viewer can read all the files.
       volumes:
         - name: hr-logs
           persistentVolumeClaim:
-            claimName: hr-logs
+            claimName: hr-logs       # the PVC created in 03-storage.yaml
 ---
 # -----------------------------------------------------------------------------
 # Service: stable internal name for the pod(s) above
@@ -115,14 +176,14 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: payroll-service
+  name: payroll-service                     # this becomes the DNS name: http://payroll-service:3007
   namespace: hr-system
   labels:
     app: payroll-service
 spec:
   type: ClusterIP                    # reachable only inside the cluster
   selector:
-    app: payroll-service
+    app: payroll-service                    # send traffic to every Ready pod carrying this label
   ports:
-    - port: 3007
-      targetPort: 3007
+    - port: 3007                 # port other pods use to reach the Service
+      targetPort: 3007           # port on the container that receives the traffic

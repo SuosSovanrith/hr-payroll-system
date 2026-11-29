@@ -8,6 +8,20 @@
 #
 # Only the gateway and the log viewer are reachable from outside. Every other service is ClusterIP.
 # -----------------------------------------------------------------------------
+# WHAT THIS FILE DOES
+#   All Services in this project are ClusterIP, which means they only have an internal address.
+#   An Ingress is a set of ROUTING RULES that tells the Ingress controller (the nginx pod installed by
+#   `minikube addons enable ingress`) how to forward outside HTTP traffic to those Services.
+#   The Ingress object itself does no work; the controller reads these rules and acts on them.
+#
+# WHAT "FANOUT" MEANS
+#   One host name fans out to several backends depending on the URL path. Here the same domain
+#   serves the API (gateway) and the log pages (log-viewer) without needing two domains.
+#
+# WHAT IS NOT LISTED HERE (on purpose)
+#   There is no rule for /internal/... or for any service other than the gateway and the log viewer, so
+#   those URLs return 404 from outside. This is how "all requests go through the gateway" is enforced.
+# -----------------------------------------------------------------------------
 # Owner  : Member 1
 # Needs  : minikube addons enable ingress
 # Apply  : kubectl apply -f k8s/30-ingress.yaml
@@ -16,27 +30,31 @@
 #          (see k8s/README.md). Without a hosts entry you can test with:
 #          curl -H "Host: hrsystem.com" http://127.0.0.1/health
 # =============================================================================
-apiVersion: networking.k8s.io/v1
+apiVersion: networking.k8s.io/v1     # Ingress lives in the "networking" API group
 kind: Ingress
 metadata:
-  name: hr-ingress
-  namespace: hr-system
+  name: hr-ingress                   # name used by `kubectl describe ingress hr-ingress -n hr-system`
+  namespace: hr-system               # an Ingress can only route to Services in its own namespace
 spec:
   ingressClassName: nginx            # handled by the minikube nginx ingress addon
+                                     # (tells Kubernetes WHICH controller should process these rules)
   rules:
-    - host: hrsystem.com
+    - host: hrsystem.com             # only requests whose Host header is hrsystem.com match these rules.
+                                     # The name resolves to 127.0.0.1 through the Windows hosts file.
       http:
         paths:
           # Business traffic -> API Gateway
+          # pathType Prefix: matches /api and everything below it (/api/auth/login, /api/employees, ...)
           - path: /api
             pathType: Prefix
             backend:
               service:
-                name: api-gateway
+                name: api-gateway    # the Service defined in 10-api-gateway.yaml
                 port:
-                  number: 3000
+                  number: 3000       # the Service's port
 
           # Health check -> API Gateway
+          # Used for quick "is the system up?" checks: http://hrsystem.com/health
           - path: /health
             pathType: Prefix
             backend:
@@ -46,10 +64,11 @@ spec:
                   number: 3000
 
           # Shared log files -> Log Viewer
+          # A different Service and a different pod: http://hrsystem.com/logs/ shows the log files
           - path: /logs
             pathType: Prefix
             backend:
               service:
-                name: log-viewer
+                name: log-viewer     # the Service defined in 20-log-viewer.yaml
                 port:
                   number: 80
